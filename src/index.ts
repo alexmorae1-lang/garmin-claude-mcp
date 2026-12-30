@@ -5,6 +5,30 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 
 const BASE = "https://intervals.icu/api/v1";
 
+// One row per kilometre, from the second-by-second record.
+export function kmSplits(streams: any) {
+  const get = (t: string): (number | null)[] => (Array.isArray(streams) ? streams : []).find((x: any) => x.type === t)?.data ?? [];
+  const time = get("time"), dist = get("distance"), hr = get("heartrate"), cad = get("cadence");
+  const out: Record<string, number | null>[] = [];
+  const avg = (v: (number | null)[], a: number, b: number) => {
+    const x = v.slice(a, b + 1).filter((n): n is number => typeof n === "number" && n > 0);
+    return x.length ? Math.round(x.reduce((p, q) => p + q, 0) / x.length) : null;
+  };
+  let from = 0;
+  for (let i = 1; i < dist.length; i++) {
+    const last = i === dist.length - 1;
+    if ((dist[i] ?? 0) < (out.length + 1) * 1000 && !last) continue;
+    const metres = (dist[i] ?? 0) - (dist[from] ?? 0), secs = (time[i] ?? 0) - (time[from] ?? 0);
+    if (metres >= 50) {
+      const beats = hr.slice(from, i + 1).filter((n): n is number => typeof n === "number");
+      const steps = avg(cad, from, i);
+      out.push({ km: out.length + 1, metres: Math.round(metres), secs, pace_s_km: Math.round((secs / metres) * 1000), hr: avg(hr, from, i), max_hr: beats.length ? Math.max(...beats) : null, cadence: steps && steps * 2 });
+    }
+    from = i;
+  }
+  return out;
+}
+
 export class MyMCP extends McpAgent {
   server = new McpServer({ name: "Intervals.icu", version: "1.0.0" });
 
@@ -37,6 +61,24 @@ export class MyMCP extends McpAgent {
         const oldest = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
         const data = await this.icu(`/athlete/${athlete}/activities?oldest=${oldest}`);
         return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      },
+    );
+
+    this.server.tool(
+      "getActivityDetail",
+      { activityId: z.string().regex(/^i?\d+$/).describe("Activity ID from getRecentActivities, e.g. i229817090") },
+      async ({ activityId }) => {
+        const [detail, streams] = await Promise.all([
+          this.icu(`/activity/${activityId}/intervals`),
+          this.icu(`/activity/${activityId}/streams.json?types=time,distance,heartrate,cadence`),
+        ]);
+        const laps = (detail.icu_intervals ?? []).map((i: any) => ({
+          type: i.type, label: i.label, start_s: i.start_time, moving_s: i.moving_time, metres: i.distance,
+          pace_s_km: i.average_speed ? Math.round(1000 / i.average_speed) : null,
+          hr: i.average_heartrate, max_hr: i.max_heartrate, cadence: i.average_cadence,
+        }));
+        const text = JSON.stringify({ laps, km: kmSplits(streams) });
+        return { content: [{ type: "text", text }] };
       },
     );
 
